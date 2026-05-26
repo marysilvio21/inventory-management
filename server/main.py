@@ -2,7 +2,17 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
 from pydantic import BaseModel
+from datetime import date, timedelta
 from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders
+
+# Fixed lead time for submitted restocking orders.
+# Per product spec: every submitted order ships in 7 days. Surfaced as a constant
+# so tests and the response payload reference the same source of truth.
+RESTOCK_LEAD_TIME_DAYS = 7
+
+# Trend-priority used by the restocking recommender. Lower rank ships first when
+# greedy-filling a budget — increasing demand wins over stable, stable over decreasing.
+TREND_PRIORITY = {"increasing": 0, "stable": 1, "decreasing": 2}
 
 app = FastAPI(title="Factory Inventory Management System")
 
@@ -80,6 +90,9 @@ class Order(BaseModel):
     actual_delivery: Optional[str] = None
     warehouse: Optional[str] = None
     category: Optional[str] = None
+    # Optional so historical orders loaded from orders.json (which lack this field)
+    # still validate. Populated only on orders created via POST /api/orders.
+    lead_time_days: Optional[int] = None
 
 class DemandForecast(BaseModel):
     id: str
@@ -89,6 +102,27 @@ class DemandForecast(BaseModel):
     forecasted_demand: int
     trend: str
     period: str
+    unit_cost: float
+
+class RestockRecommendation(BaseModel):
+    sku: str
+    name: str
+    trend: str
+    recommended_quantity: int
+    unit_cost: float
+    line_total: float
+
+class RestockingResponse(BaseModel):
+    budget: float
+    total_cost: float
+    remaining_budget: float
+    recommendations: List[RestockRecommendation]
+
+class CreateOrderRequest(BaseModel):
+    items: List[dict]
+    customer: Optional[str] = None
+    warehouse: Optional[str] = None
+    category: Optional[str] = None
 
 class BacklogItem(BaseModel):
     id: str
@@ -303,6 +337,96 @@ def get_monthly_trends():
     result = list(months.values())
     result.sort(key=lambda x: x['month'])
     return result
+
+@app.get("/api/restocking/recommendations", response_model=RestockingResponse)
+def get_restocking_recommendations(budget: float = 0):
+    """Recommend items from the demand forecast that fit within `budget`.
+
+    Strategy: trend-priority greedy. Walk items sorted by trend (increasing first,
+    then stable, then decreasing). For each item, the recommended_quantity is the
+    full forecasted_demand. If line_total fits the remaining budget, include it;
+    otherwise *continue* to the next item — a cheaper later item may still fit.
+    """
+    if budget <= 0:
+        return RestockingResponse(
+            budget=budget, total_cost=0.0, remaining_budget=max(budget, 0.0), recommendations=[]
+        )
+
+    # Stable sort keeps insertion order within a trend tier — the data file
+    # ordering doubles as a tiebreaker, which makes the output deterministic.
+    sorted_forecasts = sorted(
+        demand_forecasts,
+        key=lambda f: TREND_PRIORITY.get(f.get("trend", "stable"), 1),
+    )
+
+    remaining = budget
+    picks: List[RestockRecommendation] = []
+    for f in sorted_forecasts:
+        qty = f["forecasted_demand"]
+        unit_cost = f["unit_cost"]
+        line_total = round(qty * unit_cost, 2)
+        if line_total <= remaining:
+            picks.append(RestockRecommendation(
+                sku=f["item_sku"],
+                name=f["item_name"],
+                trend=f["trend"],
+                recommended_quantity=qty,
+                unit_cost=unit_cost,
+                line_total=line_total,
+            ))
+            remaining = round(remaining - line_total, 2)
+
+    total_cost = round(sum(p.line_total for p in picks), 2)
+    return RestockingResponse(
+        budget=budget,
+        total_cost=total_cost,
+        remaining_budget=round(budget - total_cost, 2),
+        recommendations=picks,
+    )
+
+@app.post("/api/orders", response_model=Order)
+def create_order(req: CreateOrderRequest):
+    """Create a new order from a restocking request. Persists in-memory only;
+    the new order is appended to the shared `orders` list and disappears on
+    server restart (matches the existing JSON-loaded-at-import pattern).
+    """
+    if not req.items:
+        raise HTTPException(status_code=400, detail="items must not be empty")
+
+    today = date.today()
+    # Sequence based on current list length — fine for a single-process demo,
+    # not safe for concurrent requests or a real database.
+    seq = len(orders) + 1
+    order_id = f"ord-{seq:04d}"
+    order_number = f"ORD-{today.strftime('%Y%m%d')}-{seq:04d}"
+
+    total_value = round(
+        sum(item.get("quantity", 0) * item.get("unit_cost", 0) for item in req.items),
+        2,
+    )
+
+    new_order = {
+        "id": order_id,
+        "order_number": order_number,
+        "customer": req.customer or "Internal Restock",
+        "items": req.items,
+        "status": "Submitted",
+        "order_date": today.isoformat(),
+        "expected_delivery": (today + timedelta(days=RESTOCK_LEAD_TIME_DAYS)).isoformat(),
+        "total_value": total_value,
+        "actual_delivery": None,
+        "warehouse": req.warehouse,
+        # Best-effort category default from the first item — Order model field
+        # is optional so leaving it None is also valid.
+        "category": req.category or (req.items[0].get("category") if req.items else None),
+        "lead_time_days": RESTOCK_LEAD_TIME_DAYS,
+    }
+    orders.append(new_order)
+    return new_order
+
+@app.get("/api/tasks")
+def get_tasks():
+    return []
 
 if __name__ == "__main__":
     import uvicorn
